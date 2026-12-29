@@ -1,5 +1,6 @@
 package com.custom.glassfp;
 
+import android.Manifest;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -7,6 +8,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -52,6 +54,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_WALLPAPER = 101;
     private static final int REQ_PICK_SCREENSHOT = 102;
     private static final int REQ_PICK_GIF = 103;
+    private static final int REQ_READ_PHONE_STATE = 104;
     private static final String TG_URL = "https://t.me/petrovskiytechh";
 
     private int posX;
@@ -122,6 +125,16 @@ public class MainActivity extends Activity {
         setupEdgeToEdge();
 
         prefs = getSharedPreferences("fp_prefs", MODE_PRIVATE);
+
+        // READ_PHONE_STATE lets the accessibility service suppress fingerprint
+        // animations during phone calls. Non-blocking: if denied, the service
+        // falls back to AudioManager mode / in-call UI detection.
+        if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] { Manifest.permission.READ_PHONE_STATE },
+                REQ_READ_PHONE_STATE);
+        }
+
         posX = prefs.getInt("pos_x", 540);
         posY = prefs.getInt("pos_y", 1750);
         int legacySize = prefs.getInt("size", 260);
