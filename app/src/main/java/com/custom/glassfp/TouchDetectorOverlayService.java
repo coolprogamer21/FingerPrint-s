@@ -14,11 +14,14 @@ import android.graphics.Canvas;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.Drawable;
 import android.hardware.camera2.CameraManager;
+import android.media.AudioManager;
 import android.os.Build;
+import android.telecom.TelecomManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.telephony.TelephonyManager;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -42,11 +45,21 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     private static final long TOUCH_COOLDOWN_MS = 650L;
     private static final long TOUCH_VALID_WINDOW_MS = 3_000L;
     private static final long LOCKSCREEN_TIMEOUT_MS = 1_800L;
+    private static final long CALL_QUERY_THROTTLE_MS = 500L;
 
     private WindowManager wm;
     private KeyguardManager km;
     private PowerManager pm;
     private CameraManager camMgr;
+    private TelephonyManager telephonyMgr;
+    private TelecomManager telecomMgr;
+    private AudioManager audioMgr;
+    private boolean telephonyCallbackRegistered = false;
+    // Latched by the telephony callback / live query. Deliberately NOT cleared by
+    // resetState() (screen on/off): a call survives locking/unlocking the screen.
+    private boolean inPhoneCall = false;
+    private long lastCallQueryMs = 0L;
+    private boolean lastCallQueryResult = false;
 
     private LiquidDropView dropView;
     private View touchWatcher;
@@ -78,6 +91,21 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             public void onCameraAvailable(String cameraId) {
             }
         };
+
+    // TelephonyCallback exists since API 31 and minSdk is 33. The callback must
+    // also implement CallStateListener (a named class, since an anonymous class
+    // cannot add interfaces) or TelephonyManager will never dispatch to it.
+    private class CallStateCallback extends TelephonyManager.TelephonyCallback
+            implements TelephonyManager.TelephonyCallback.CallStateListener {
+        @Override
+        public void onCallStateChanged(int state) {
+            boolean active = state == TelephonyManager.CALL_STATE_RINGING
+                || state == TelephonyManager.CALL_STATE_OFFHOOK;
+            uiHandler.post(() -> setInPhoneCall(active));
+        }
+    }
+
+    private final CallStateCallback telephonyCallback = new CallStateCallback();
 
     private final Runnable wallpaperSyncRunnable = new Runnable() {
         @Override
@@ -122,6 +150,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         prevLocked = locked;
         animActive = false;
         unlockHandled = false;
+        // inPhoneCall intentionally survives: a call spans screen on/off and lock/unlock.
         blockedByNonFp = false;
         scannerTouched = false;
         lastTouchMs = 0L;
@@ -135,6 +164,13 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
         pm = (PowerManager) getSystemService(POWER_SERVICE);
         camMgr = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+        telephonyMgr = (TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
+        telecomMgr = (TelecomManager) getSystemService(Context.TELECOM_SERVICE);
+        audioMgr = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+
+        registerTelephonyCallbackIfNeeded();
+        // A call may already be ringing/active when the service (re)connects.
+        inPhoneCall = queryPhoneCallActive();
 
         if (camMgr != null) {
             try {
@@ -173,30 +209,138 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         return km != null && km.isKeyguardLocked();
     }
 
-    private boolean isNearScanner(MotionEvent ev) {
+    private void registerTelephonyCallbackIfNeeded() {
+        if (telephonyMgr == null || telephonyCallbackRegistered) return;
+        try {
+            telephonyMgr.registerTelephonyCallback(getMainExecutor(), telephonyCallback);
+            telephonyCallbackRegistered = true;
+        } catch (Throwable ignored) {
+            // READ_PHONE_STATE not granted (yet) on this build: the AudioManager
+            // and in-call-package fallbacks in isInPhoneCall() still apply, and
+            // registration is retried on the next forced query (e.g. after the
+            // user grants the permission in MainActivity).
+        }
+    }
+
+    // READ_PHONE_STATE is only a fallback-gated permission here: every source
+    // below is caught, so denial degrades to the next source instead of crashing.
+    @SuppressWarnings("MissingPermission")
+    private boolean queryPhoneCallActive() {
+        // Device-aggregate state (dialing/ringing/active/holding, managed and
+        // self-managed ConnectionServices). Requires READ_PHONE_STATE.
+        try {
+            if (telecomMgr != null && telecomMgr.isInCall()) return true;
+        } catch (Throwable ignored) {}
+        // Cellular subscription state (API 31+; throws UnsupportedOperationException
+        // on devices without FEATURE_TELEPHONY_CALLING, hence the catch-all).
+        try {
+            if (telephonyMgr != null
+                    && telephonyMgr.getCallStateForSubscription() != TelephonyManager.CALL_STATE_IDLE) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        // Permission-free fallback: ringing / in-call audio mode.
+        try {
+            if (audioMgr != null) {
+                int mode = audioMgr.getMode();
+                if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private boolean isInPhoneCall() {
+        return isInPhoneCall(false);
+    }
+
+    private boolean isInPhoneCall(boolean forceRefresh) {
+        long now = SystemClock.uptimeMillis();
+        // Accessibility events arrive in bulk (typeAllMask); don't hit the
+        // telephony/audio binder calls for every one of them. The telephony
+        // callback latches real call changes instantly, and playAnimation()
+        // forces a fresh query, so throttling here loses nothing.
+        if (!forceRefresh && lastCallQueryMs != 0L
+                && (now - lastCallQueryMs) < CALL_QUERY_THROTTLE_MS) {
+            return inPhoneCall || lastCallQueryResult;
+        }
+        if (forceRefresh) registerTelephonyCallbackIfNeeded();
+        lastCallQueryMs = now;
+        boolean queried = queryPhoneCallActive();
+        lastCallQueryResult = queried;
+        if (queried) {
+            if (!inPhoneCall) setInPhoneCall(true);
+            return true;
+        }
+        // Both live sources say "no call": clear a stale latch (e.g. the IDLE
+        // callback was missed) instead of suppressing animations forever.
+        if (inPhoneCall && audioMgr != null) {
+            setInPhoneCall(false);
+        }
+        return false;
+    }
+
+    private void setInPhoneCall(boolean active) {
+        if (inPhoneCall == active) {
+            if (active && animActive) destroyOverlay();
+            return;
+        }
+        inPhoneCall = active;
+        if (active) {
+            // A call just started: kill any animation already on screen.
+            // The touch watcher stays mounted but is gated by isInPhoneCall(),
+            // so suppression lifts by itself when the call ends.
+            destroyOverlay();
+        } else if (isLocked() && isScreenOn()) {
+            // Call ended while still on the lockscreen: remount the watcher
+            // (mountTouchWatcher() was gated during the call) so the next
+            // scanner touch animates without waiting for another event.
+            mountTouchWatcher();
+        }
+    }
+
+    private boolean isPhoneCallPackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        // In-call / ringing UI across OEMs (Pixel, Samsung, Xiaomi, Oppo/OnePlus...).
+        // Transient signal only: never latched, AudioManager/Telephony cover duration.
+        return pkg.contains("incallui")
+            || pkg.contains("dialer")
+            || pkg.contains("telephonyui")
+            || pkg.equals("com.android.server.telecom");
+    }
+
+    // True only for a press inside the fingerprint reader's own bounds
+    // (pos_x/pos_y center, icon_size diameter), plus a small slop for
+    // finger-center offset. Touches elsewhere on the lockscreen must never
+    // trigger an animation, and a touch event without usable coordinates
+    // (0,0) is not evidence of a reader press either.
+    private boolean isOnScanner(MotionEvent ev) {
         float x = (ev.getRawX() != 0f) ? ev.getRawX() : ev.getX();
         float y = (ev.getRawY() != 0f) ? ev.getRawY() : ev.getY();
         if (x <= 0f && y <= 0f) {
-            return true;
+            return false;
         }
         SharedPreferences sp = getSharedPreferences("fp_prefs", MODE_PRIVATE);
         int cx = sp.getInt("pos_x", 540);
         int cy = sp.getInt("pos_y", 1750);
         int legacySize = sp.getInt("size", 260);
         int iconSize = sp.getInt("icon_size", legacySize);
-        float radius = Math.max(260f, iconSize * 1.45f);
+        if (iconSize <= 0) iconSize = 260;
+        float slop = 16f * getResources().getDisplayMetrics().density;
+        float radius = iconSize * 0.5f + slop;
         return Math.hypot(x - cx, y - cy) <= radius;
     }
 
     private void mountTouchWatcher() {
-        if (touchWatcher != null || !isLocked() || !isScreenOn()) return;
+        if (touchWatcher != null || !isLocked() || !isScreenOn() || isInPhoneCall()) return;
         try {
             touchWatcher = new View(this);
             touchWatcher.setOnTouchListener((v, ev) -> {
                 int action = ev.getActionMasked();
                 if (action == MotionEvent.ACTION_OUTSIDE || action == MotionEvent.ACTION_DOWN) {
-                    if (!isLocked() || !isScreenOn() || blockedByNonFp) return false;
-                    if (!isNearScanner(ev)) return false;
+                    if (!isLocked() || !isScreenOn() || blockedByNonFp || isInPhoneCall()) return false;
+                    if (!isOnScanner(ev)) return false;
 
                     scannerTouched = true;
                     lastTouchMs = SystemClock.uptimeMillis();
@@ -237,7 +381,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
     private void onLockscreenTouch() {
         long now = SystemClock.uptimeMillis();
-        if (!isScreenOn() || !isLocked() || blockedByNonFp) {
+        if (!isScreenOn() || !isLocked() || blockedByNonFp || isInPhoneCall()) {
             destroyOverlay();
             return;
         }
@@ -261,6 +405,11 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         uiHandler.removeCallbacks(lockscreenTimeoutRunnable);
 
         if (blockedByNonFp) {
+            destroyOverlay();
+            return;
+        }
+
+        if (isInPhoneCall()) {
             destroyOverlay();
             return;
         }
@@ -331,6 +480,19 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         }
         if (event == null) return;
 
+        String eventPkg = event.getPackageName() != null
+            ? event.getPackageName().toString().toLowerCase(Locale.ROOT) : "";
+        if (isPhoneCallPackage(eventPkg)) {
+            // Ringing / in-call UI is in the foreground: never animate over it.
+            // Return before the locked/unlock handling below; prevLocked is
+            // re-evaluated (and gated) on the next non-call event.
+            if (animActive) destroyOverlay();
+            return;
+        }
+        if (isInPhoneCall() && animActive) {
+            destroyOverlay();
+        }
+
         boolean lockedNow = isLocked();
         if (lockedNow) {
             detectNonFingerprintEvent(event);
@@ -347,9 +509,10 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             boolean isFpView = cls.contains("fingerprint") || cls.contains("udfps") || cls.contains("gxzw")
                 || desc.contains("fingerprint") || desc.contains("отпечат");
 
-            if (isFpView && (type == AccessibilityEvent.TYPE_VIEW_CLICKED
-                || type == AccessibilityEvent.TYPE_VIEW_SELECTED
-                || type == AccessibilityEvent.TYPE_VIEW_FOCUSED)) {
+            // Only an actual press (CLICKED) on the reader view counts: the
+            // view also gains focus/selection merely when the lockscreen
+            // presents it, which must not start an animation.
+            if (isFpView && type == AccessibilityEvent.TYPE_VIEW_CLICKED) {
                 scannerTouched = true;
                 lastTouchMs = SystemClock.uptimeMillis();
                 onLockscreenTouch();
@@ -371,6 +534,8 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         if (!isScreenOn()) return;
         if (requireLocked && !isLocked()) return;
         if (blockedByNonFp) return;
+        // Central gate for every trigger path; force a fresh query here.
+        if (isInPhoneCall(true)) return;
 
         lastAnimMs = SystemClock.uptimeMillis();
         animActive = true;
@@ -589,6 +754,12 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             try {
                 camMgr.unregisterAvailabilityCallback(cameraAvailabilityCallback);
             } catch (Throwable ignored) {}
+        }
+        if (telephonyMgr != null && telephonyCallbackRegistered) {
+            try {
+                telephonyMgr.unregisterTelephonyCallback(telephonyCallback);
+            } catch (Throwable ignored) {}
+            telephonyCallbackRegistered = false;
         }
         try { unregisterReceiver(receiver); } catch (Throwable ignored) {}
         destroyOverlay();
