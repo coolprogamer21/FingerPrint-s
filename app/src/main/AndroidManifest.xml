@@ -4,6 +4,10 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Lets the service detect ringing/active calls and suppress fingerprint
+         animations during them. Denial is tolerated: AudioManager mode and
+         in-call UI packages are used as permission-free fallbacks. -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
